@@ -5,46 +5,210 @@ branding:
   color: "blue"
 inputs:
   token:
-    description: "Github authentication token to use"
+    description: "GitHub token"
     required: false
     default: ${{ github.token }}
   free-up-all-storage:
-    description: "Aggressively free up all possible disk space on the runner before installing Nix, using wimpysworld/nothing-but-nix. When false, a minimal amount of space is still reclaimed"
+    description: "Reclaim more runner disk space before installing Nix (removes pre-installed toolchains)"
     required: false
     default: "false"
+  cache-action:
+    description: "Nix cache backend: `cache-nix-action` or `hestia`"
+    required: false
+    default: "cache-nix-action"
+  max-cached-store-size:
+    description: "Max Nix store size cache-nix-action saves, e.g. `8G`; `auto` sizes it from free disk space"
+    required: false
+    default: "auto"
+  hestia-gc:
+    description: "`only` to run just `hestia gc` in this job, e.g. a weekly one; `true` to run it after this job on the default branch. Set it in exactly one job"
+    required: false
+    default: "false"
+  steps:
+    description: "Newline- or comma-separated steps to run: `free-up-storage`, `install-nix`, `nix-config`, `cache`, `cachix`, `direnv`; all if empty"
+    required: false
+    default: ""
+  skip:
+    description: "Newline- or comma-separated steps not to run, from the same list as `steps`"
+    required: false
+    default: ""
+  nix-distribution:
+    description: "Nix to install: `nix` (upstream Nix) or `determinate` (Determinate Nix)"
+    required: false
+    default: "nix"
+  cachix-name:
+    description: "Cachix cache to pull from and push to; Cachix isn't set up if empty"
+    required: false
+    default: ""
+  cachix-auth-token:
+    description: "Cachix auth token from a GitHub secret, needed to push or to read a private cache"
+    required: false
+    default: ""
+  cachix-skip-push:
+    description: "`true` to only pull from the Cachix cache, `false` to push from every branch; pushes from the default branch if empty"
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
-    - name: Free up storage
-      uses: wimpysworld/nothing-but-nix@687c797a730352432950c707ab493fcc951818d7 # v10
+    - name: Check inputs
+      if: inputs.cache-action != 'cache-nix-action' && inputs.cache-action != 'hestia'
+      shell: bash
+      env:
+        CACHE_ACTION: ${{ inputs.cache-action }}
+      run: |
+        echo "::error::Unknown cache-action '$CACHE_ACTION', expected 'cache-nix-action' or 'hestia'"
+        exit 1
+
+    - name: Select steps
+      id: select
+      shell: bash
+      env:
+        STEPS: ${{ inputs.steps }}
+        SKIP: ${{ inputs.skip }}
+        NIX_DISTRIBUTION: ${{ inputs.nix-distribution }}
+        HESTIA_GC: ${{ inputs.hestia-gc }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: bash "${{ github.action_path }}/scripts/select-steps.sh"
+
+    - name: Run hestia gc
+      if: steps.select.outputs.hestia-gc == 'true'
+      uses: Mic92/hestia/gc@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
       with:
-        hatchet-protocol: ${{ inputs.free-up-all-storage == 'true' && 'rampage' || 'holster' }}
+        # Keep in sync with the ref above; the default, "latest", can pick a pre-release.
+        version: v3.2.0
+        github-token: ${{ inputs.token }}
+
+    # It feeds both free-up-storage and the cache.
+    - name: Plan storage
+      id: storage
+      if: steps.select.outputs.free-up-storage == 'true' || steps.select.outputs.cache == 'true'
+      shell: bash
+      env:
+        CACHE_ACTION: ${{ inputs.cache-action }}
+        MAX_STORE_SIZE: ${{ inputs.max-cached-store-size }}
+        FILES_HASH: ${{ hashFiles('**/*.nix', '**/flake.lock') }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: bash "${{ github.action_path }}/scripts/plan-storage.sh"
+
+    - name: Free up storage
+      if: steps.select.outputs.free-up-storage == 'true'
+      uses: wimpysworld/nothing-but-nix@b2574ec1cf1462bee0a34de0fb6ff11ad3c43cb2 # v12
+      with:
+        # The stronger protocols also purge apt packages, which takes minutes of the build's CPU time.
+        hatchet-protocol: ${{ inputs.free-up-all-storage == 'true' && 'carve' || 'holster' }}
+        root-safe-haven: ${{ steps.storage.outputs.root-safe-haven }}
+        mnt-safe-haven: ${{ steps.storage.outputs.mnt-safe-haven }}
 
     - name: Install Nix
-      uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342 # v31.11.0
+      if: steps.select.outputs.install-nix == 'true' && inputs.nix-distribution == 'nix'
+      uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       with:
         github_access_token: ${{ inputs.token }}
 
+    - name: Install Determinate Nix
+      if: steps.select.outputs.install-nix == 'true' && inputs.nix-distribution == 'determinate'
+      uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      with:
+        github-token: ${{ inputs.token }}
+
     - name: Setup nixConfig from flake.nix
+      if: steps.select.outputs.nix-config == 'true'
       shell: bash
       run: bash "${{ github.action_path }}/scripts/setup-nixconfig.sh"
 
+    # Its post step runs last, after the cache is saved.
+    - name: Nix cache stats (before cache setup)
+      if: steps.select.outputs.cache == 'true'
+      uses: pyTooling/Actions/with-post-step@2a0ab37e97feeb06d545da58111dfbaf54e2ea13 # v9.5.0
+      env:
+        CACHE_ACTION: ${{ inputs.cache-action }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        JOB_STATUS: ${{ job.status }}
+      with:
+        key: NMS_CACHE_STATS_BEFORE
+        main: |
+          bash "${{ github.action_path }}/scripts/cache-stats.sh" start || echo "::warning::Nix cache stats failed"
+        post: |
+          bash "${{ github.action_path }}/scripts/cache-stats.sh" report || echo "::warning::Nix cache stats failed"
+
     - name: Setup Nix Cache
+      id: cache-nix-action
+      if: steps.select.outputs.cache == 'true' && inputs.cache-action == 'cache-nix-action'
       uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
       with:
         nix: true
         save: true
-        primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
-        restore-prefixes-first-match: nix-${{ runner.os }}-
-        gc-max-store-size: 2G
+        primary-key: ${{ steps.storage.outputs.primary-key }}
+        restore-prefixes-first-match: ${{ steps.storage.outputs.key-prefix }}
+        gc-max-store-size: ${{ steps.storage.outputs.gc-max-store-size }}
         purge: true
-        purge-prefixes: nix-${{ runner.os }}-
+        purge-prefixes: ${{ steps.storage.outputs.key-prefix }}
         purge-primary-key: never
         purge-last-accessed: "P14D"
         token: ${{ inputs.token }}
 
+    # Registered before hestia so its post step (gc) runs after hestia's upload.
+    - name: Schedule hestia gc
+      if: steps.select.outputs.cache == 'true' && inputs.cache-action == 'hestia'
+      uses: pyTooling/Actions/with-post-step@2a0ab37e97feeb06d545da58111dfbaf54e2ea13 # v9.5.0
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        HESTIA_GC: ${{ inputs.hestia-gc }}
+      with:
+        key: NMS_HESTIA_GC
+        main: "true"
+        post: |
+          bash "${{ github.action_path }}/scripts/hestia-gc.sh" || echo "::warning::hestia gc failed, so the cache wasn't pruned; the error is in this step's log. gc needs 'actions: write'."
+
+    - name: Setup Nix Cache (hestia)
+      if: steps.select.outputs.cache == 'true' && inputs.cache-action == 'hestia'
+      uses: Mic92/hestia@3810628b712e04690a9b526954d6036ed3240410 # v3.2.0
+      with:
+        # Keep in sync with the ref above; the default, "latest", can pick a pre-release.
+        version: v3.2.0
+        github-token: ${{ inputs.token }}
+        # Paths signed by another cache can be fetched from there again.
+        upstream-cache-filter: "true"
+
+    # Its post step runs before the cache's post steps, including cache-nix-action's GC.
+    - name: Nix cache stats (after cache setup)
+      if: steps.select.outputs.cache == 'true'
+      uses: pyTooling/Actions/with-post-step@2a0ab37e97feeb06d545da58111dfbaf54e2ea13 # v9.5.0
+      env:
+        CACHE_ACTION: ${{ inputs.cache-action }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        PRIMARY_KEY: ${{ steps.storage.outputs.primary-key }}
+        RESTORED_KEY: ${{ steps.cache-nix-action.outputs.restored-key }}
+        HIT_PRIMARY_KEY: ${{ steps.cache-nix-action.outputs.hit-primary-key }}
+        HIT_FIRST_MATCH: ${{ steps.cache-nix-action.outputs.hit-first-match }}
+      with:
+        key: NMS_CACHE_STATS_AFTER
+        main: |
+          bash "${{ github.action_path }}/scripts/cache-stats.sh" restored || echo "::warning::Nix cache stats failed"
+        post: |
+          bash "${{ github.action_path }}/scripts/cache-stats.sh" finish || echo "::warning::Nix cache stats failed"
+
+    - name: Setup Cachix
+      if: steps.select.outputs.cachix == 'true' && inputs.cachix-name != ''
+      uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18
+      with:
+        name: ${{ inputs.cachix-name }}
+        # Code from a fork could read the token, which `pull_request_target` would hand to it.
+        authToken: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && inputs.cachix-auth-token || '' }}
+        # For `pull_request_target`, the ref is the base branch.
+        skipPush: ${{ inputs.cachix-skip-push || github.event.pull_request != null || github.ref_name != github.event.repository.default_branch }}
+
+    # Cachix's post-build hook would otherwise replace hestia's, which then caches nothing.
+    - name: Combine post-build hooks
+      if: steps.select.outputs.cachix == 'true' && inputs.cachix-name != '' && steps.select.outputs.cache == 'true' && inputs.cache-action == 'hestia'
+      shell: bash
+      run: bash "${{ github.action_path }}/scripts/combine-hooks.sh"
+
     - name: Check for .envrc
       id: check-envrc
+      if: steps.select.outputs.direnv == 'true'
       shell: bash
       run: |
         if [ -f "${{ github.workspace }}/.envrc" ]; then
@@ -52,12 +216,6 @@ runs:
         fi
 
     - name: Setup direnv shell
-      if: steps.check-envrc.outputs.exists == 'true'
+      if: steps.select.outputs.direnv == 'true' && steps.check-envrc.outputs.exists == 'true'
       shell: bash
       run: bash "${{ github.action_path }}/scripts/setup-direnv.sh"
-
-    - uses: mdarocha/comment-flake-lock-changelog@709edb53d1a4937e9792876a036671f3316f1186 # v1.0.2
-      if: github.event_name == 'pull_request'
-      with:
-        pull-request-number: ${{ github.event.pull_request.number }}
-        token: ${{ inputs.token }}
